@@ -1,6 +1,9 @@
 #include "scene.h"
+#include "server/cursor.h"
 #include "server/gl.h"
+#include "server/server.h"
 #include "server/ui.h"
+#include "server/wl_seat.h"
 #include "util/alloc.h"
 #include "util/debug.h"
 #include "util/font.h"
@@ -8,7 +11,9 @@
 #include "util/png.h"
 #include "util/prelude.h"
 #include <GLES2/gl2.h>
+#include <math.h>
 #include <spng.h>
+#include <time.h>
 
 static constexpr int PACKED_ATLAS_SIZE = 4096;
 static constexpr int PACKED_ATLAS_WIDTH = 2048;
@@ -18,6 +23,9 @@ static constexpr int ATLAS_HEIGHT = 256;
 static constexpr int FONT_CHAR_WIDTH = 8;
 static constexpr int FONT_CHAR_HEIGHT = 16;
 static constexpr int CHARS_PER_ROW = (ATLAS_WIDTH / FONT_CHAR_WIDTH);
+static constexpr size_t TRAIL_MAX_SAMPLES = 2048;
+static constexpr int TRAIL_MAX_SUBDIVISIONS = 64;
+static constexpr float TRAIL_SAMPLE_SPACING = 2.0f;
 
 static_assert(PACKED_ATLAS_SIZE == STATIC_ARRLEN(UTIL_TERMINUS_FONT));
 static_assert(PACKED_ATLAS_WIDTH * PACKED_ATLAS_HEIGHT == ATLAS_WIDTH * ATLAS_HEIGHT);
@@ -29,6 +37,10 @@ static constexpr char SHADER_FRAG_TEXCOPY[] = {
 
 static constexpr char SHADER_VERT_TEXCOPY[] = {
 #embed "glsl/texcopy.vert"
+    , 0};
+
+static constexpr char SHADER_FRAG_TRAIL[] = {
+#embed "glsl/trail.frag"
     , 0};
 
 struct vtx_shader {
@@ -93,6 +105,7 @@ static void object_render(struct scene_object *object);
 static void object_sort(struct scene *scene, struct scene_object *object);
 
 static void draw_debug_text(struct scene *scene);
+static void draw_trail(struct scene *scene);
 static void draw_frame(struct scene *scene);
 static void draw_vertex_list(struct scene_shader *shader, size_t num_vertices);
 static void rect_build(struct vtx_shader out[static 6], const struct box *src,
@@ -478,9 +491,234 @@ draw_debug_text(struct scene *scene) {
     }
 }
 
+static uint64_t
+trail_now_ms() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+static inline float
+trail_absf(float v) {
+    return v < 0 ? -v : v;
+}
+
+static inline struct scene_trail_point *
+trail_point(struct scene_cursor_trail *trail, size_t i) {
+    return &trail->points[(trail->start + i) % SCENE_TRAIL_MAX_POINTS];
+}
+
+static inline void
+trail_pop_oldest(struct scene_cursor_trail *trail) {
+    trail->start = (trail->start + 1) % SCENE_TRAIL_MAX_POINTS;
+    trail->count--;
+}
+
+static void
+trail_update(struct scene *scene) {
+    struct scene_cursor_trail *trail = &scene->trail;
+
+    // The trail is only drawn while the cursor is visible (i.e. in menus). When the game grabs the
+    // pointer, the cursor is hidden and any existing trail is discarded.
+    struct server *server = scene->ui->server;
+    if (!trail->enabled || !server->cursor->show || scene->ui->width <= 0 ||
+        scene->ui->height <= 0) {
+        trail->start = 0;
+        trail->count = 0;
+        trail->has_last = false;
+        return;
+    }
+
+    uint64_t now = trail_now_ms();
+    while (trail->count > 0 && now - trail_point(trail, 0)->time_ms >= trail->duration_ms) {
+        trail_pop_oldest(trail);
+    }
+
+    // The pointer position is in surface-local coordinates, which may differ from the size of the
+    // buffer being rendered to.
+    float x = server->seat->pointer.x * scene->ui->render_width / scene->ui->width;
+    float y = server->seat->pointer.y * scene->ui->render_height / scene->ui->height;
+
+    // Only add a new point once the cursor has moved. The first sample after the cursor becomes
+    // visible is only recorded, so that the trail does not start with a jump from wherever the
+    // cursor was last seen.
+    bool moved = trail->has_last &&
+                 (trail_absf(x - trail->last_x) >= 0.5f || trail_absf(y - trail->last_y) >= 0.5f);
+    bool first = !trail->has_last;
+
+    trail->last_x = x;
+    trail->last_y = y;
+    trail->has_last = true;
+
+    if (first || !moved) {
+        return;
+    }
+
+    if (trail->count == SCENE_TRAIL_MAX_POINTS) {
+        trail_pop_oldest(trail);
+    }
+    *trail_point(trail, trail->count) = (struct scene_trail_point){.x = x, .y = y, .time_ms = now};
+    trail->count++;
+}
+
+static inline float
+trail_catmull_rom_axis(float p0, float p1, float p2, float p3, float t) {
+    float t2 = t * t, t3 = t2 * t;
+    return 0.5f * (2 * p1 + (p2 - p0) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+                   (3 * p1 - p0 - 3 * p2 + p3) * t3);
+}
+
+static inline struct scene_trail_point
+trail_catmull_rom(const struct scene_trail_point *p0, const struct scene_trail_point *p1,
+                  const struct scene_trail_point *p2, const struct scene_trail_point *p3,
+                  float t) {
+    // Uniform Catmull-Rom spline between p1 (t = 0) and p2 (t = 1). This rounds off the corners
+    // between cursor samples so the trail follows a smooth curve rather than straight segments.
+    return (struct scene_trail_point){
+        .x = trail_catmull_rom_axis(p0->x, p1->x, p2->x, p3->x, t),
+        .y = trail_catmull_rom_axis(p0->y, p1->y, p2->y, p3->y, t),
+    };
+}
+
+static void
+draw_trail(struct scene *scene) {
+    // The OpenGL context must be current.
+    struct scene_cursor_trail *trail = &scene->trail;
+    if (trail->count < 2) {
+        return;
+    }
+
+    struct trail_sample {
+        float x, y, life;
+    };
+    static struct trail_sample samples[TRAIL_MAX_SAMPLES];
+    static struct vtx_shader vertices[(TRAIL_MAX_SAMPLES - 1) * 6];
+    size_t num_samples = 0;
+
+    uint64_t now = trail_now_ms();
+
+    // Walk from the newest point to the oldest, subdividing each segment along a curve every few
+    // pixels. Stop once the samples become older than the trail duration.
+    bool expired = false;
+    for (size_t i = trail->count; i-- > 0 && !expired && num_samples < TRAIL_MAX_SAMPLES;) {
+        struct scene_trail_point *p2 = trail_point(trail, i);
+
+        if (i == 0) {
+            double age = ((double)now - (double)p2->time_ms) / trail->duration_ms;
+            if (age < 1.0) {
+                samples[num_samples++] = (struct trail_sample){p2->x, p2->y, 1.0f - (float)age};
+            }
+            break;
+        }
+
+        struct scene_trail_point *p1 = trail_point(trail, i - 1);
+        struct scene_trail_point *p0 = (i >= 2) ? trail_point(trail, i - 2) : p1;
+        struct scene_trail_point *p3 = (i + 1 < trail->count) ? trail_point(trail, i + 1) : p2;
+
+        float dist = hypotf(p2->x - p1->x, p2->y - p1->y);
+        int steps = (int)ceilf(dist / TRAIL_SAMPLE_SPACING);
+        if (steps < 1) {
+            steps = 1;
+        } else if (steps > TRAIL_MAX_SUBDIVISIONS) {
+            steps = TRAIL_MAX_SUBDIVISIONS;
+        }
+
+        for (int s = 0; s < steps && num_samples < TRAIL_MAX_SAMPLES; s++) {
+            float t = 1.0f - (float)s / steps;
+
+            double time_ms = (double)p1->time_ms + ((double)p2->time_ms - (double)p1->time_ms) * t;
+            double age = ((double)now - time_ms) / trail->duration_ms;
+            if (age >= 1.0) {
+                expired = true;
+                break;
+            }
+
+            struct scene_trail_point pos = trail_catmull_rom(p0, p1, p2, p3, t);
+            samples[num_samples++] = (struct trail_sample){pos.x, pos.y, 1.0f - (float)age};
+        }
+    }
+
+    if (num_samples < 2) {
+        return;
+    }
+
+    // Turn the samples into a ribbon which gets thinner and more transparent towards its tail.
+    size_t num_vertices = 0;
+    float prev_nx = 0.0f, prev_ny = 1.0f;
+    struct {
+        float lx, ly, rx, ry, rgba[4];
+    } prev_edge = {};
+
+    for (size_t k = 0; k < num_samples; k++) {
+        struct trail_sample *a = &samples[k > 0 ? k - 1 : k];
+        struct trail_sample *b = &samples[k + 1 < num_samples ? k + 1 : k];
+
+        float tx = a->x - b->x, ty = a->y - b->y;
+        float len = hypotf(tx, ty);
+        float nx = prev_nx, ny = prev_ny;
+        if (len > 1e-3f) {
+            nx = -ty / len;
+            ny = tx / len;
+        }
+        prev_nx = nx;
+        prev_ny = ny;
+
+        struct trail_sample *cur = &samples[k];
+        float half_width = trail->size * 0.5f * (0.25f + 0.75f * cur->life);
+
+        float lx = cur->x + nx * half_width, ly = cur->y + ny * half_width;
+        float rx = cur->x - nx * half_width, ry = cur->y - ny * half_width;
+        float rgba[4] = {trail->rgba[0], trail->rgba[1], trail->rgba[2],
+                         trail->rgba[3] * cur->life};
+
+        if (k > 0) {
+            const struct {
+                float x, y, v;
+                const float *rgba;
+            } quad[6] = {
+                {prev_edge.lx, prev_edge.ly, -1.0f, prev_edge.rgba},
+                {prev_edge.rx, prev_edge.ry, 1.0f, prev_edge.rgba},
+                {lx, ly, -1.0f, rgba},
+                {prev_edge.rx, prev_edge.ry, 1.0f, prev_edge.rgba},
+                {rx, ry, 1.0f, rgba},
+                {lx, ly, -1.0f, rgba},
+            };
+            for (size_t q = 0; q < 6; q++) {
+                struct vtx_shader *vtx = &vertices[num_vertices++];
+                vtx->src_pos[0] = 0.0f;
+                vtx->src_pos[1] = quad[q].v;
+                vtx->dst_pos[0] = quad[q].x;
+                vtx->dst_pos[1] = quad[q].y;
+                memcpy(vtx->src_rgba, quad[q].rgba, sizeof(vtx->src_rgba));
+                memcpy(vtx->dst_rgba, quad[q].rgba, sizeof(vtx->dst_rgba));
+            }
+        }
+
+        prev_edge.lx = lx;
+        prev_edge.ly = ly;
+        prev_edge.rx = rx;
+        prev_edge.ry = ry;
+        memcpy(prev_edge.rgba, rgba, sizeof(rgba));
+    }
+
+    server_gl_shader_use(trail->shader);
+    glUniform2f(trail->shader_u_dst_size, scene->ui->render_width, scene->ui->render_height);
+    glUniform2f(trail->shader_u_src_size, 1, 1);
+
+    gl_using_buffer(GL_ARRAY_BUFFER, trail->vbo) {
+        glBufferData(GL_ARRAY_BUFFER, num_vertices * sizeof(*vertices), vertices, GL_STREAM_DRAW);
+
+        // The trail shader does not sample any texture, but draw_vertex_list expects one to be
+        // bound.
+        gl_using_texture(GL_TEXTURE_2D, scene->buffers.font_tex) {
+            draw_vertex_list(&(struct scene_shader){.shader = trail->shader}, num_vertices);
+        }
+    }
+}
+
 static inline bool
 should_draw_frame(struct scene *scene) {
-    return util_debug_enabled || wl_list_length(&scene->objects.sorted) ||
+    return util_debug_enabled || scene->trail.count > 0 || wl_list_length(&scene->objects.sorted) ||
            wl_list_length(&scene->objects.unsorted_text) ||
            wl_list_length(&scene->objects.unsorted_mirrors) ||
            wl_list_length(&scene->objects.unsorted_images);
@@ -497,6 +735,8 @@ draw_frame(struct scene *scene) {
     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE);
 
     glViewport(0, 0, scene->ui->render_width, scene->ui->render_height);
+
+    trail_update(scene);
 
     if (!should_draw_frame(scene)) {
         // TODO: Scene rendering could potentially be synchronized with the game subsurface (or
@@ -546,6 +786,8 @@ draw_frame(struct scene *scene) {
             object_render(object);
         }
     }
+
+    draw_trail(scene);
 
     if (util_debug_enabled) {
         draw_debug_text(scene);
@@ -756,7 +998,22 @@ scene_create(struct config *cfg, struct server_gl *gl, struct server_ui *ui) {
         }
 
         free(atlas);
+
+        // Initialize the cursor trail resources.
+        scene->trail.shader = server_gl_compile(scene->gl, SHADER_VERT_TEXCOPY, SHADER_FRAG_TRAIL);
+        if (!scene->trail.shader) {
+            ww_log(LOG_ERROR, "error creating cursor trail shader");
+            server_gl_exit(scene->gl);
+            goto fail_compile_texture_copy;
+        }
+        scene->trail.shader_u_src_size =
+            glGetUniformLocation(scene->trail.shader->program, "u_src_size");
+        scene->trail.shader_u_dst_size =
+            glGetUniformLocation(scene->trail.shader->program, "u_dst_size");
+        glGenBuffers(1, &scene->trail.vbo);
     }
+
+    scene_use_config(scene, cfg);
 
     scene->on_gl_frame.notify = on_gl_frame;
     wl_signal_add(&gl->events.frame, &scene->on_gl_frame);
@@ -787,14 +1044,32 @@ scene_destroy(struct scene *scene) {
             free(scene->shaders.data[i].name);
         }
 
-        glDeleteBuffers(2, (GLuint[]){scene->buffers.debug, scene->buffers.stencil_rect});
+        glDeleteBuffers(3, (GLuint[]){scene->buffers.debug, scene->buffers.stencil_rect,
+                                      scene->trail.vbo});
         glDeleteTextures(1, &scene->buffers.font_tex);
+        server_gl_shader_destroy(scene->trail.shader);
     }
     free(scene->shaders.data);
 
     wl_list_remove(&scene->on_gl_frame.link);
 
     free(scene);
+}
+
+void
+scene_use_config(struct scene *scene, struct config *cfg) {
+    struct config_cursor_trail *trail = &cfg->theme.cursor_trail;
+
+    scene->trail.enabled = trail->enabled;
+    for (size_t i = 0; i < 4; i++) {
+        scene->trail.rgba[i] = trail->color[i] / 255.0f;
+    }
+    scene->trail.size = trail->size;
+    scene->trail.duration_ms = trail->duration;
+
+    scene->trail.start = 0;
+    scene->trail.count = 0;
+    scene->trail.has_last = false;
 }
 
 struct scene_image *

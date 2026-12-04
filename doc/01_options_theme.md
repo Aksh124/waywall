@@ -14,6 +14,7 @@ local config = {
         cursor_theme = "",
         cursor_icon = "",
         cursor_size = 0,
+        cursor_trail = nil,
 
         ninb_anchor = "",
         ninb_opacity = 1.0,
@@ -23,6 +24,19 @@ local config = {
 return config
 ```
 
+## Colors
+
+Options which take a color accept a hex color code in any of the following
+forms, with or without the leading `#`:
+
+  - `#rgb` (e.g. `#6cf`, which is the same as `#66ccff`)
+  - `#rgba` (e.g. `#6cfc`, which is the same as `#66ccffcc`)
+  - `#rrggbb`
+  - `#rrggbbaa`
+
+The alpha component (`a`) sets opacity, where `00` is fully transparent and
+`ff` is fully opaque. If it is omitted, the color is fully opaque.
+
 ## Background
 
 The `background` or `background_png` option determines the background of the
@@ -31,7 +45,7 @@ waywall window. `background_png` specifies the path to a PNG file, otherwise
 visible while the Minecraft window does not occupy the entire waywall window
 (e.g. while using Thin BT or boat eye.)
 
-For `background`, you may specify either an RGB or RGBA hex color. Different
+For `background`, you may specify any hex color (see [Colors](#colors)). Different
 compositors may handle non-opaque background colors differently, and non-opaque
 colors may not appear correctly if waywall is fullscreened.
 
@@ -53,6 +67,38 @@ option should point to a valid Xcursor file within the specified theme.
 > variables and [`cursor_shape_v1`] protocol for picking a cursor theme, but
 > GNOME does not support either of these mechanisms and instead only exposes a
 > GNOME-specific DBus interface.
+
+## Cursor trail
+
+The `cursor_trail` option draws a smooth, fading trail behind the cursor.
+The trail is only drawn while the cursor is visible (i.e. while in a menu, such
+as the inventory), and is hidden while the game has control of the mouse.
+
+The trail is disabled by default. To enable it, provide a table like the
+following:
+
+```lua
+cursor_trail = {
+    color = "#66c2ffcc",
+    size = 8,
+    duration = 150,
+}
+```
+
+All of the fields are optional:
+
+  - `color`: a hex color in any of the forms described under [Colors](#colors).
+    The alpha component sets the opacity of the newest part of the trail.
+    Defaults to `#ffffffa0`.
+  - `size`: the width of the newest part of the trail, in pixels. The trail
+    gets thinner as it fades out. Defaults to `8`.
+  - `duration`: how long each part of the trail stays visible, in milliseconds.
+    Defaults to `150`.
+  - `enabled`: set to `false` to disable the trail without removing the table.
+    Defaults to `true`.
+
+> The trail is drawn whenever the game draws a new frame, so it will update less
+> smoothly if the game is running at a low framerate.
 
 ## Ninjabrain Bot
 

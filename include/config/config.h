@@ -63,6 +63,13 @@ struct config {
 
             double opacity;
         } ninb;
+
+        struct config_cursor_trail {
+            bool enabled;
+            uint8_t color[4];
+            int size;
+            int duration;
+        } cursor_trail;
     } theme;
 
     struct {

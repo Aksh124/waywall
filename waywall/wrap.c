@@ -660,6 +660,7 @@ wrap_set_config(struct wrap *wrap, struct config *cfg) {
     server_config_destroy(server_config);
 
     config_vm_set_wrap(cfg->vm, wrap);
+    scene_use_config(wrap->scene, cfg);
 
     wrap->cfg = cfg;
     if (wrap->cfg->theme.ninb.anchor == ANCHOR_NONE) {

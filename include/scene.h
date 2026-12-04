@@ -11,6 +11,8 @@
 [[maybe_unused]] static constexpr int SHADER_SRC_RGBA_ATTRIB_LOC = 2;
 [[maybe_unused]] static constexpr int SHADER_DST_RGBA_ATTRIB_LOC = 3;
 
+[[maybe_unused]] static constexpr size_t SCENE_TRAIL_MAX_POINTS = 256;
+
 struct scene {
     struct server_gl *gl;
     struct server_ui *ui;
@@ -46,6 +48,29 @@ struct scene {
     } objects;
 
     int skipped_frames;
+
+    struct scene_cursor_trail {
+        bool enabled;
+        float rgba[4];
+        int32_t size;
+        uint32_t duration_ms;
+
+        // Ring buffer of recent cursor positions (in render coordinates), oldest first.
+        struct scene_trail_point {
+            float x, y;
+            uint64_t time_ms;
+        } points[SCENE_TRAIL_MAX_POINTS];
+        size_t start, count;
+
+        // The last sampled cursor position. This is kept separately from the trail points so that
+        // a stationary cursor does not keep adding new points as the old ones expire.
+        float last_x, last_y;
+        bool has_last;
+
+        struct server_gl_shader *shader;
+        int shader_u_src_size, shader_u_dst_size;
+        unsigned int vbo;
+    } trail;
 
     struct wl_listener on_gl_frame;
 };
@@ -88,6 +113,7 @@ struct scene_object;
 
 struct scene *scene_create(struct config *cfg, struct server_gl *gl, struct server_ui *ui);
 void scene_destroy(struct scene *scene);
+void scene_use_config(struct scene *scene, struct config *cfg);
 
 struct scene_image *scene_add_image(struct scene *scene, const struct scene_image_options *options,
                                     const char *path);

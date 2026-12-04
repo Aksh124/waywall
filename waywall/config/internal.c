@@ -34,32 +34,51 @@ config_dump_stack(lua_State *L) {
     }
 }
 
+static int
+hex_digit(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    } else if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    } else if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
 int
 config_parse_hex(uint8_t rgba[static 4], const char *raw) {
-    ssize_t len = strlen(raw);
-    bool maybe_valid_rgb = (len == 6) || (len == 7 && raw[0] == '#');
-    bool maybe_valid_rgba = (len == 8) || (len == 9 && raw[0] == '#');
-    if (!maybe_valid_rgb && !maybe_valid_rgba) {
+    // Accepts RGB, RGBA, RRGGBB, and RRGGBBAA hex colors, with or without a leading '#'. The short
+    // forms expand each digit (e.g. "#6cf" is equivalent to "#66ccff").
+    if (raw[0] == '#') {
+        raw++;
+    }
+
+    size_t len = strlen(raw);
+    if (len != 3 && len != 4 && len != 6 && len != 8) {
         return 1;
     }
 
-    unsigned int r = 0, g = 0, b = 0, a = 255;
-    if (maybe_valid_rgb) {
-        ssize_t n = sscanf(raw[0] == '#' ? raw + 1 : raw, "%02x%02x%02x", &r, &g, &b);
-        if (n != 3) {
-            return 1;
-        }
-    } else {
-        ssize_t n = sscanf(raw[0] == '#' ? raw + 1 : raw, "%02x%02x%02x%02x", &r, &g, &b, &a);
-        if (n != 4) {
+    int digits[8];
+    for (size_t i = 0; i < len; i++) {
+        digits[i] = hex_digit(raw[i]);
+        if (digits[i] < 0) {
             return 1;
         }
     }
 
-    rgba[0] = r;
-    rgba[1] = g;
-    rgba[2] = b;
-    rgba[3] = a;
+    bool short_form = (len == 3 || len == 4);
+    size_t num_channels = short_form ? len : len / 2;
 
+    uint8_t out[4] = {0, 0, 0, 255};
+    for (size_t i = 0; i < num_channels; i++) {
+        if (short_form) {
+            out[i] = digits[i] * 17;
+        } else {
+            out[i] = digits[i * 2] * 16 + digits[i * 2 + 1];
+        }
+    }
+
+    memcpy(rgba, out, sizeof(out));
     return 0;
 }

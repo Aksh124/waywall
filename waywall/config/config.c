@@ -62,6 +62,13 @@ static const struct config defaults = {
                     .anchor = ANCHOR_NONE,
                     .opacity = 1.0,
                 },
+            .cursor_trail =
+                {
+                    .enabled = false,
+                    .color = {255, 255, 255, 160},
+                    .size = 8,
+                    .duration = 150,
+                },
         },
     .shaders = {},
 };
@@ -697,6 +704,55 @@ process_config_theme_ninb_anchor(struct config *cfg) {
 }
 
 static int
+process_config_theme_cursor_trail(struct config *cfg) {
+    // stack state
+    // 3: config.theme.cursor_trail
+    // 2: config.theme
+    // 1: config
+    ww_assert(lua_gettop(cfg->vm->L) == 3);
+
+    struct config_cursor_trail *trail = &cfg->theme.cursor_trail;
+    trail->enabled = true;
+
+    if (get_bool(cfg, "enabled", &trail->enabled, "theme.cursor_trail.enabled", false) != 0) {
+        return 1;
+    }
+
+    char *raw_color = nullptr;
+    if (get_string(cfg, "color", &raw_color, "theme.cursor_trail.color", false) != 0) {
+        return 1;
+    }
+    if (raw_color) {
+        if (config_parse_hex(trail->color, raw_color) != 0) {
+            ww_log(LOG_ERROR,
+                   "expected 'theme.cursor_trail.color' to have a valid hex color, got '%s'",
+                   raw_color);
+            free(raw_color);
+            return 1;
+        }
+        free(raw_color);
+    }
+
+    if (get_int(cfg, "size", &trail->size, "theme.cursor_trail.size", false) != 0) {
+        return 1;
+    }
+    if (trail->size <= 0) {
+        ww_log(LOG_ERROR, "'theme.cursor_trail.size' must be a positive integer");
+        return 1;
+    }
+
+    if (get_int(cfg, "duration", &trail->duration, "theme.cursor_trail.duration", false) != 0) {
+        return 1;
+    }
+    if (trail->duration <= 0) {
+        ww_log(LOG_ERROR, "'theme.cursor_trail.duration' must be a positive integer");
+        return 1;
+    }
+
+    return 0;
+}
+
+static int
 process_config_theme(struct config *cfg) {
     // stack state
     // 2:   config.theme
@@ -769,6 +825,11 @@ process_config_theme(struct config *cfg) {
 
     if (get_double(cfg, "ninb_opacity", &cfg->theme.ninb.opacity, "theme.ninb_opacity", false) !=
         0) {
+        return 1;
+    }
+
+    if (get_table(cfg, "cursor_trail", process_config_theme_cursor_trail, "theme.cursor_trail",
+                  false) != 0) {
         return 1;
     }
 
