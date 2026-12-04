@@ -518,8 +518,6 @@ static void
 trail_update(struct scene *scene) {
     struct scene_cursor_trail *trail = &scene->trail;
 
-    // The trail is only drawn while the cursor is visible (i.e. in menus). When the game grabs the
-    // pointer, the cursor is hidden and any existing trail is discarded.
     struct server *server = scene->ui->server;
     if (!trail->enabled || !server->cursor->show || scene->ui->width <= 0 ||
         scene->ui->height <= 0) {
@@ -534,14 +532,9 @@ trail_update(struct scene *scene) {
         trail_pop_oldest(trail);
     }
 
-    // The pointer position is in surface-local coordinates, which may differ from the size of the
-    // buffer being rendered to.
     float x = server->seat->pointer.x * scene->ui->render_width / scene->ui->width;
     float y = server->seat->pointer.y * scene->ui->render_height / scene->ui->height;
 
-    // Only add a new point once the cursor has moved. The first sample after the cursor becomes
-    // visible is only recorded, so that the trail does not start with a jump from wherever the
-    // cursor was last seen.
     bool moved = trail->has_last &&
                  (trail_absf(x - trail->last_x) >= 0.5f || trail_absf(y - trail->last_y) >= 0.5f);
     bool first = !trail->has_last;
@@ -572,8 +565,6 @@ static inline struct scene_trail_point
 trail_catmull_rom(const struct scene_trail_point *p0, const struct scene_trail_point *p1,
                   const struct scene_trail_point *p2, const struct scene_trail_point *p3,
                   float t) {
-    // Uniform Catmull-Rom spline between p1 (t = 0) and p2 (t = 1). This rounds off the corners
-    // between cursor samples so the trail follows a smooth curve rather than straight segments.
     return (struct scene_trail_point){
         .x = trail_catmull_rom_axis(p0->x, p1->x, p2->x, p3->x, t),
         .y = trail_catmull_rom_axis(p0->y, p1->y, p2->y, p3->y, t),
@@ -597,8 +588,6 @@ draw_trail(struct scene *scene) {
 
     uint64_t now = trail_now_ms();
 
-    // Walk from the newest point to the oldest, subdividing each segment along a curve every few
-    // pixels. Stop once the samples become older than the trail duration.
     bool expired = false;
     for (size_t i = trail->count; i-- > 0 && !expired && num_samples < TRAIL_MAX_SAMPLES;) {
         struct scene_trail_point *p2 = trail_point(trail, i);
@@ -642,7 +631,6 @@ draw_trail(struct scene *scene) {
         return;
     }
 
-    // Turn the samples into a ribbon which gets thinner and more transparent towards its tail.
     size_t num_vertices = 0;
     float prev_nx = 0.0f, prev_ny = 1.0f;
     struct {
@@ -708,8 +696,6 @@ draw_trail(struct scene *scene) {
     gl_using_buffer(GL_ARRAY_BUFFER, trail->vbo) {
         glBufferData(GL_ARRAY_BUFFER, num_vertices * sizeof(*vertices), vertices, GL_STREAM_DRAW);
 
-        // The trail shader does not sample any texture, but draw_vertex_list expects one to be
-        // bound.
         gl_using_texture(GL_TEXTURE_2D, scene->buffers.font_tex) {
             draw_vertex_list(&(struct scene_shader){.shader = trail->shader}, num_vertices);
         }

@@ -48,8 +48,7 @@ hex_digit(char c) {
 
 int
 config_parse_hex(uint8_t rgba[static 4], const char *raw) {
-    // Accepts RGB, RGBA, RRGGBB, and RRGGBBAA hex colors, with or without a leading '#'. The short
-    // forms expand each digit (e.g. "#6cf" is equivalent to "#66ccff").
+    // RGB, RGBA, RRGGBB, or RRGGBBAA, with an optional leading '#'.
     if (raw[0] == '#') {
         raw++;
     }
